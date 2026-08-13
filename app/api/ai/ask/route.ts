@@ -5,8 +5,9 @@ import config from "@/lib/server/config";
 
 export const runtime = "nodejs";
 
-const GEMINI_URL =
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent";
+const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+const MODEL_PRIMARY = "gemini-3.5-flash";
+const MODEL_FALLBACK = "gemini-2.5-flash";
 
 export async function POST(req: NextRequest) {
   try {
@@ -26,47 +27,51 @@ export async function POST(req: NextRequest) {
     const question = body.question || "";
 
     const db = await connectToDatabase();
-    const tickets = await db
-      .collection("tickets")
-      .find(
-        {},
-        {
-          projection: {
-            title: 1,
-            description: 1,
-            status: 1,
-            type: 1,
-            module: 1,
-            screen_name: 1,
-            url: 1,
-            routing: 1,
-            branch: 1,
-            commits: 1,
-            assigned_to: 1,
-            assigned_by: 1,
-            updated_at: 1,
-          },
-        }
-      )
-      .toArray();
+    // No projection — send every field so the model can answer questions about
+    // pending reasons, milestones, parent/clone relationships, etc., not just
+    // the handful of fields it happened to have before.
+    const tickets = await db.collection("tickets").find({}).sort({ updated_at: -1 }).toArray();
 
     const mappedTickets = tickets.map((t) => {
-      const { _id, updated_at, ...rest } = t;
-      return { ...rest, id: _id, updated_at: String(updated_at || "") };
+      const { _id, created_at, updated_at, ...rest } = t;
+      return {
+        id: _id,
+        ...rest,
+        created_at: String(created_at || ""),
+        updated_at: String(updated_at || ""),
+      };
     });
 
     const prompt =
       "You are helping a developer search their own ticket history. Below is a JSON array of " +
-      "tickets they've logged. Answer the question using ONLY this data — reference ticket " +
-      "titles, branch names, modules, screens and commit info exactly as given. If nothing " +
-      "matches, say so plainly.\n\n" +
+      "every ticket they've logged, with all fields: id, title, description, status, type, " +
+      "assigned_by, assigned_to, pending_from, pending_reason, module, screen_name, url, " +
+      "routing, branch, commits, milestone_dates, parent_id, created_by_email, created_at, " +
+      "updated_at.\n\n" +
+      "Answer the question using ONLY this data. Search across ALL fields — title, " +
+      "description, module, screen_name, branch, commit messages, pending_reason, routing, " +
+      "etc. — not just the title. When you reference a ticket, always include its id " +
+      "(e.g. \"Report tab issue (id: 9850661448)\") so the user can look it up. If multiple " +
+      "tickets match, list each with its id. If nothing matches, say so plainly instead of " +
+      "guessing.\n\n" +
       `TICKETS:\n${JSON.stringify(mappedTickets)}\n\nQUESTION: ${question}`;
 
-    const resp = await fetch(`${GEMINI_URL}?key=${config.geminiApiKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
-    });
+    async function callGemini(model: string) {
+      return fetch(`${GEMINI_BASE}/${model}:generateContent`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": config.geminiApiKey,
+        },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+      });
+    }
+
+    let resp = await callGemini(MODEL_PRIMARY);
+    if (!resp.ok && (resp.status === 404 || resp.status === 400)) {
+      // Primary model unavailable/retired — retry once with the fallback model.
+      resp = await callGemini(MODEL_FALLBACK);
+    }
 
     if (!resp.ok) {
       const errText = await resp.text();
